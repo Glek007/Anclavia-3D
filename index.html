@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Анклавия 3D — Симулятор ИИ с кольцевой памятью</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: #07111a; color: #e6f2ff; overflow: hidden; touch-action: none; }
+    #canvas-container { width: 100vw; height: 100vh; display: block; }
+
+    .hud {
+      position: fixed; top: 10px; left: 10px; right: 10px;
+      display: flex; flex-wrap: wrap; gap: 8px; pointer-events: none; z-index: 10;
+    }
+    .card {
+      background: rgba(10, 22, 34, 0.82); backdrop-filter: blur(8px);
+      border: 1px solid rgba(90, 180, 255, 0.25); border-radius: 14px;
+      padding: 10px 12px; font-size: 12px; line-height: 1.4; pointer-events: auto;
+      box-shadow: 0 4px 20px rgba(0,0,0,0.4);
+    }
+    .title { font-weight: 700; font-size: 13px; color: #5ec8ff; margin-bottom: 4px; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(115px, 1fr)); gap: 4px 10px; }
+    .val { font-weight: 700; color: #fff; }
+    .ok { color: #4ade80; }
+    .warn { color: #facc15; }
+    .bad { color: #f87171; }
+
+    .controls {
+      position: fixed; bottom: 12px; left: 10px; right: 10px;
+      display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; z-index: 10;
+    }
+    button {
+      background: rgba(18, 42, 66, 0.9); color: #e6f2ff;
+      border: 1px solid rgba(94, 200, 255, 0.4); border-radius: 12px;
+      padding: 8px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    button:active { transform: scale(0.96); background: #1e4b75; }
+    button.danger { border-color: rgba(248, 113, 113, 0.6); color: #fecaca; }
+
+    #brain-viz {
+      display: flex; gap: 2px; align-items: flex-end; height: 26px; margin-top: 6px;
+    }
+    .neuron-bar {
+      flex: 1; background: #38bdf8; border-radius: 2px; min-height: 2px; transition: height 0.08s;
+    }
+  </style>
+</head>
+<body>
+  <div id="canvas-container"></div>
+
+  <div class="hud">
+    <div class="card" style="flex: 1 1 260px;">
+      <div class="title">🏔️ Анклавия 3D • Фьорды (Одда)</div>
+      <div class="grid">
+        <div>Время: <span id="ui-time" class="val">08:00</span></div>
+        <div>Баланс: <span id="ui-money" class="val ok">550 $</span></div>
+        <div>Скалы: <span id="ui-temp" class="val ok">+21.0 °C</span></div>
+        <div>Шум: <span id="ui-noise" class="val ok">38 дБ</span></div>
+        <div>Энергия: <span id="ui-energy" class="val">100%</span></div>
+        <div>Статус: <span id="ui-action" class="val">Старт</span></div>
+      </div>
+    </div>
+
+    <div class="card" style="flex: 1 1 240px;">
+      <div class="title">🧠 Кольцевая RNN + World Model</div>
+      <div class="grid">
+        <div>Шагов: <span id="ui-step" class="val">0</span></div>
+        <div>Награда: <span id="ui-reward" class="val">0.0</span></div>
+        <div>Ошибка мира: <span id="ui-wloss" class="val">0.000</span></div>
+        <div>Скорость: <span id="ui-speed" class="val">1x</span></div>
+      </div>
+      <div id="brain-viz" title="Активность кольцевой памяти h_t"></div>
+    </div>
+  </div>
+
+  <div class="controls">
+    <button onclick="setSpeed(1)">1x Реалтайм</button>
+    <button onclick="setSpeed(15)">15x Обучение</button>
+    <button onclick="setSpeed(60)">60x Турбо</button>
+    <button class="danger" onclick="triggerEmergency()">⚠️ ЧП у ГЭС</button>
+    <button onclick="resetBrain()">🔄 Сброс ИИ</button>
+  </div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com",
+        "three/addons/": "https://unpkg.com"
+      }
+    }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+    // ================= 1. 3D-СЦЕНА АНКЛАВИИ =================
+    const container = document.getElementById('canvas-container');
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b1d2e);
+    scene.fog = new THREE.FogExp2(0x0b1d2e, 0.012);
+
+    const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 300);
+    camera.position.set(22, 18, 26);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    container.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.target.set(0, 4, 0);
+
+    // Освещение
+    const ambientLight = new THREE.AmbientLight(0x88b4dc, 1.1);
+    scene.add(ambientLight);
+    const dirLight = new THREE.DirectionalLight(0xfff4d6, 1.8);
+    dirLight.position.set(20, 35, 15);
+    scene.add(dirLight);
+
+    // Вода фьорда
+    const waterGeo = new THREE.PlaneGeometry(160, 160);
+    const waterMat = new THREE.MeshStandardMaterial({ color: 0x0b5d78, roughness: 0.25, metalness: 0.4 });
+    const water = new THREE.Mesh(waterGeo, waterMat);
+    water.rotation.x = -Math.PI / 2;
+    scene.add(water);
+
+    // Берег и скалы
+    const groundGeo = new THREE.BoxGeometry(36, 1.5, 28);
+    const groundMat = new THREE.MeshStandardMaterial({ color: 0x243629, roughness: 0.9 });
+    const ground = new THREE.Mesh(groundGeo, groundMat);
+    ground.position.set(0, 0.5, -2);
+    scene.add(ground);
+
+    // Левая и правая горные скалы
+    const cliffMat = new THREE.MeshStandardMaterial({ color: 0x3b4652, roughness: 0.95 });
+    const leftCliff = new THREE.Mesh(new THREE.ConeGeometry(12, 24, 7), cliffMat);
+    leftCliff.position.set(-14, 12, -8);
+    scene.add(leftCliff);
+
+    const rightCliff = new THREE.Mesh(new THREE.ConeGeometry(13, 26, 7), cliffMat);
+    rightCliff.position.set(14, 13, -7);
+    scene.add(rightCliff);
+
+    // Круглая 8-этажная башня (без острых углов!)
+    const towerGroup = new THREE.Group();
+    const towerMat = new THREE.MeshStandardMaterial({ color: 0xdbeafe, roughness: 0.4 });
+    const glassMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x075985, roughness: 0.1 });
+    for (let floor = 0; floor < 8; floor++) {
+      const r = 3.2 - floor * 0.06;
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 0.85, 32), towerMat);
+      body.position.y = 1.6 + floor * 1.1;
+      towerGroup.add(body);
+
+      const win = new THREE.Mesh(new THREE.CylinderGeometry(r + 0.03, r + 0.03, 0.35, 32), glassMat);
+      win.position.y = 1.6 + floor * 1.1;
+      towerGroup.add(win);
+    }
+    // Купол башни
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(2.7, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2), glassMat);
+    dome.position.y = 10.2;
+    towerGroup.add(dome);
+    towerGroup.position.set(-5, 0, 2);
+    scene.add(towerGroup);
+
+    // Плоская горная платформа (< 2 км) и навесной мост
+    const platMat = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.5, roughness: 0.5 });
+    const platform = new THREE.Mesh(new THREE.CylinderGeometry(3.8, 3.8, 0.5, 32), platMat);
+    platform.position.set(7.5, 7.5, -3);
+    scene.add(platform);
+
+    // Навесной мост от 7 этажа круглой башни к платформе
+    const bridgeGeo = new THREE.BoxGeometry(11.5, 0.25, 1.4);
+    const bridgeMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.6 });
+    const bridge = new THREE.Mesh(bridgeGeo, bridgeMat);
+    bridge.position.set(1.2, 7.6, -0.5);
+    bridge.rotation.y = 0.38;
+    scene.add(bridge);
+
+    // ГЭС и водопад на правой скале
+    const waterfallGeo = new THREE.BoxGeometry(1.6, 14, 0.4);
+    const waterfallMat = new THREE.MeshStandardMaterial({ color: 0x7dd3fc, emissive: 0x0284c7, transparent: true, opacity: 0.85 });
+    const waterfall = new THREE.Mesh(waterfallGeo, waterfallMat);
+    waterfall.position.set(9.5, 7.5, -2.5);
+    scene.add(waterfall);
+
+    const hydroStation = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.2, 2.5, 24), new THREE.MeshStandardMaterial({ color: 0x0ea5e9 }));
+    hydroStation.position.set(8.5, 2.2, 1.5);
+    scene.add(hydroStation);
+
+    // Скальный тоннель (обогреваемый зал +17..25°C)
+    const caveLight = new THREE.PointLight(0xff8c42, 3, 10);
+    caveLight.position.set(-10, 3, -3);
+    scene.add(caveLight);
+    const caveEntrance = new THREE.Mesh(new THREE.TorusGeometry(1.6, 0.35, 16, 32, Math.PI), new THREE.MeshStandardMaterial({ color: 0xf97316, emissive: 0x9a3412 }));
+    caveEntrance.position.set(-10, 1.3, -2.5);
+    scene.add(caveEntrance);
+
+    // 3D-агент (житель-инженер Анклавии)
+    const agentGroup = new THREE.Group();
+    const agentBody = new THREE.Mesh(new THREE.CapsuleGeometry(0.45, 0.9, 8, 16), new THREE.MeshStandardMaterial({ color: 0x4ade80, emissive: 0x166534 }));
+    agentBody.position.y = 1.0;
+    agentGroup.add(agentBody);
+    agentGroup.position.set(-5, 1.3, 4);
+    scene.add(agentGroup);
+
+    // Координаты локаций для перемещения агента
+    const LOCATIONS = {
+      0: new THREE.Vector3(7.5, 1.3, 3.2),   // Работа на ГЭС
+      1: new THREE.Vector3(-9.5, 1.3, -1.5), // Обогрев скального зала
+      2: new THREE.Vector3(-5.0, 1.3, 5.5),  // Отдых у круглой башни
+      3: new THREE.Vector3(6.5, 7.8, -2.5)   // Патруль навесного моста / плато
+    };
+    let targetPos = LOCATIONS[2].clone();
+
+    // ================= 2. НЕЙРОСЕТЬ (He Normal + ReLU + Кольцо + World Model) =================
+    const STATE_DIM = 6;   // [время/24, темп/30, шум/100, энергия/100, деньги/2000, тревога]
+    const HIDDEN_DIM = 24;
+    const ACTION_DIM = 4;
+
+    function heNormal(fanIn) {
+      const std = Math.sqrt(2.0 / fanIn);
+      let u = 0, v = 0;
+      while (u === 0) u = Math.random();
+      while (v === 0) v = Math.random();
+      return std * Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+    }
+
+    function createMatrix(rows, cols) {
+      return Array.from({ length: rows }, () => Array.from({ length: cols }, () => heNormal(cols)));
+    }
+
+    let Wx = createMatrix(HIDDEN_DIM, STATE_DIM);
+    let Wh = createMatrix(HIDDEN_DIM, HIDDEN_DIM);
+    let bh = Array.from({ length: HIDDEN_DIM }, () => (Math.random() * 0.02) - 0.01); // [-0.01, 0.01]
+
+    let Wa = createMatrix(ACTION_DIM, HIDDEN_DIM); // Actor
+    let Wv = createMatrix(1, HIDDEN_DIM);          // Critic
+    let Ww = createMatrix(STATE_DIM, HIDDEN_DIM);  // World Model (прогноз X_{t+1})
+
+    let h_prev = new Array(HIDDEN_DIM).fill(0);
+
+    function layerNorm(vec) {
+      const mean = vec.reduce((a, b) => a + b, 0) / vec.length;
+      const variance = vec.reduce((a, b) => a + (b - mean) ** 2, 0) / vec.length;
+      const std = Math.sqrt(variance + 1e-5);
+      return vec.map(v => (v - mean) / std);
+    }
+
+    function forward(x) {
+      // h_t = LayerNorm(ReLU(Wx * X + Wh * h_{t-1} + b))
+      const rawH = new Array(HIDDEN_DIM);
+      for (let i = 0; i < HIDDEN_DIM; i++) {
+        let sum = bh[i];
+        for (let j = 0; j < STATE_DIM; j++) sum += Wx[i][j] * x[j];
+        for (let j = 0; j < HIDDEN_DIM; j++) sum += Wh[i][j] * h_prev[j];
+        rawH[i] = Math.max(0, sum); // ReLU
+      }
+      const h_t = layerNorm(rawH);
+
+      const logits = Wa.map(row => row.reduce((s, w, j) => s + w * h_t[j], 0));
+      const value = Wv[0].reduce((s, w, j) => s + w * h_t[j], 0);
+      const predNextX = Ww.map(row => row.reduce((s, w, j) => s + w * h_t[j], 0));
+
+      // Softmax
+      const maxLogit = Math.max(...logits);
+      const exps = logits.map(l => Math.exp(l - maxLogit));
+      const sumExp = exps.reduce((a, b) => a + b, 0);
+      const probs = exps.map(e => e / sumExp);
+
+      return { h_t, probs, value, predNextX };
+    }
+
+    // ================= 3. СИМУЛЯТОР АНКЛАВИИ =================
+    let sim = {
+      time: 8.0,
+      temp: 21.0,
+      noise: 38.0,
+      energy: 100.0,
+      money: 550.0,
+      emergency: 0,
+      step: 0,
+      lastReward: 0,
+      worldLoss: 0,
+      actionName: 'Старт'
+    };
+
+    function getStateVec() {
+      return [
+        sim.time / 24.0,
+        sim.temp / 30.0,
+        sim.noise / 100.0,
+        sim.energy / 100.0,
+        Math.max(-1, Math.min(2, sim.money / 2000.0)),
+        sim.emergency
+      ];
+    }
+
+    const ACTION_NAMES = [
+      '⚡ Смена на ГЭС',
+      '🔥 Обогрев скал',
+      '🏛️ Отдых в башне',
+      '🌉 Патруль моста / ЧП'
+    ];
+
+    function stepSimulation() {
+      const x_t = getStateVec();
+      const { h_t, probs, value, predNextX } = forward(x_t);
+
+      // Выбор действия по вероятностям
+      let r = Math.random(), cum = 0, action = 0;
+      for (let i = 0; i < ACTION_DIM; i++) {
+        cum += probs[i];
+        if (r <= cum) { action = i; break; }
+      }
+
+      let reward = 0;
+      sim.noise = 36 + Math.random() * 6; // Тишина < 50 дБ
+
+      if (action === 0) {
+        // Работа на ГЭС (закон: нельзя после 21:00!)
+        if (sim.time < 21.0 && sim.time >= 6.0 && sim.energy > 20) {
+          sim.money += 35;
+          sim.energy -= 12;
+          reward += 8.0;
+        } else {
+          reward -= 12.0; // Нарушение режима труда после 21:00 или переутомление
+        }
+      } else if (action === 1) {
+        // Поддержка температуры в пробуренных скалах (+17..+25°C)
+        sim.temp = Math.min(25.0, sim.temp + 2.8);
+        sim.energy -= 5;
+        reward += (sim.temp >= 17.0 && sim.temp <= 25.0) ? 5.0 : -4.0;
+      } else if (action === 2) {
+        // Отдых в круглой 8-этажной башне
+        sim.energy = Math.min(100.0, sim.energy + 18);
+        reward += (sim.energy < 60) ? 6.0 : 1.5;
+      } else if (action === 3) {
+        // Патруль навесного моста и устранение ЧП у ГЭС
+        if (sim.emergency > 0) {
+          sim.emergency = 0;
+          sim.money += 100;
+          reward += 25.0; // Успешно отразил ЧП!
+        } else {
+          sim.energy -= 4;
+          reward += 1.0;
+        }
+      }
+
+      // Остывание скал к естественным +6..8°C
+      sim.temp = Math.max(6.5, sim.temp - 0.55);
+      if (sim.temp < 17.0) reward -= 6.0; // Нарушение климата в скалах!
+      if (sim.emergency > 0) reward -= 10.0; // Неустранённая тревога
+
+      sim.time = (sim.time + 0.5) % 24.0;
+      sim.step++;
+      sim.lastReward = reward;
+      sim.actionName = ACTION_NAMES[action];
+      targetPos = LOCATIONS[action].clone();
+
+      const x_next = getStateVec();
+
+      // Ошибка предсказания реальности (World Model Loss)
+      let wLoss = 0;
+      for (let i = 0; i < STATE_DIM; i++) {
+        const err = predNextX[i] - x_next[i];
+        wLoss += err * err;
+        // Обновление весов World Model
+        for (let j = 0; j < HIDDEN_DIM; j++) {
+          Ww[i][j] -= 0.015 * err * h_t[j];
+        }
+      }
+      sim.worldLoss = wLoss / STATE_DIM;
+
+      // Онлайн-обучение с подкреплением (Actor-Critic + BPTT в кольцо)
+      const { value: nextVal } = forward(x_next);
+      const tdError = reward + 0.92 * nextVal - value;
+      const lr = 0.012;
+
+      for (let j = 0; j < HIDDEN_DIM; j++) {
+        Wv[0][j] += lr * tdError * h_t[j];
+        for (let a = 0; a < ACTION_DIM; a++) {
+          const grad = (a === action ? 1 - probs[a] : -probs[a]);
+          Wa[a][j] += lr * tdError * grad * h_t[j];
+        }
+        // Небольшая адаптация кольцевых весов памяти
+        if (h_t[j] > 0) {
+          bh[j] += 0.001 * tdError;
+          for (let k = 0; k < STATE_DIM; k++) {
+            Wx[j][k] += 0.002 * tdError * x_t[k];
+          }
+          for (let k = 0; k < HIDDEN_DIM; k++) {
+            Wh[j][k] += 0.001 * tdError * h_prev[k];
+          }
+        }
+      }
+
+      // Передаём память по кругу непрерывно!
+      h_prev = h_t;
+    }
+
+    // ================= 4. УПРАВЛЕНИЕ И ИНТЕРФЕЙС =================
+    let simSpeed = 1;
+    window.setSpeed = (s) => {
+      simSpeed = s;
+      document.getElementById('ui-speed').textContent = s + 'x';
+    };
+    window.triggerEmergency = () => {
+      sim.emergency = 1;
+      sim.noise = 58;
+    };
+    window.resetBrain = () => {
+      Wx = createMatrix(HIDDEN_DIM, STATE_DIM);
+      Wh = createMatrix(HIDDEN_DIM, HIDDEN_DIM);
+      bh = Array.from({ length: HIDDEN_DIM }, () => (Math.random() * 0.02) - 0.01);
+      h_prev = new Array(HIDDEN_DIM).fill(0);
+      sim.step = 0;
+      sim.money = 550;
+      sim.temp = 21.0;
+      sim.emergency = 0;
+    };
+
+    // Полоски визуализации кольцевой памяти h_t
+    const brainViz = document.getElementById('brain-viz');
+    const bars = [];
+    for (let i = 0; i < HIDDEN_DIM; i++) {
+      const b = document.createElement('div');
+      b.className = 'neuron-bar';
+      brainViz.appendChild(b);
+      bars.push(b);
+    }
+
+    function updateUI() {
+      const hh = Math.floor(sim.time).toString().padStart(2, '0');
+      const mm = (sim.time % 1 >= 0.5) ? '30' : '00';
+      document.getElementById('ui-time').textContent = `${hh}:${mm}`;
+      document.getElementById('ui-money').textContent = `${Math.round(sim.money)} $`;
+
+      const tempEl = document.getElementById('ui-temp');
+      tempEl.textContent = `+${sim.temp.toFixed(1)} °C`;
+      tempEl.className = 'val ' + (sim.temp >= 17 && sim.temp <= 25 ? 'ok' : 'bad');
+
+      const noiseEl = document.getElementById('ui-noise');
+      noiseEl.textContent = `${Math.round(sim.noise)} дБ`;
+      noiseEl.className = 'val ' + (sim.noise < 50 ? 'ok' : 'bad');
+
+      document.getElementById('ui-energy').textContent = `${Math.round(sim.energy)}%`;
+      document.getElementById('ui-action').textContent = sim.emergency ? '⚠️ ТРЕВОГА ГЭС!' : sim.actionName;
+      document.getElementById('ui-step').textContent = sim.step;
+      document.getElementById('ui-reward').textContent = sim.lastReward.toFixed(1);
+      document.getElementById('ui-wloss').textContent = sim.worldLoss.toFixed(4);
+
+      for (let i = 0; i < HIDDEN_DIM; i++) {
+        const val = Math.min(100, Math.max(8, (h_prev[i] + 1.5) * 30));
+        bars[i].style.height = val + '%';
+        bars[i].style.background = sim.emergency ? '#f87171' : '#38bdf8';
+      }
+
+      // Свечение скального зала зависит от температуры
+      caveLight.intensity = sim.temp >= 17 ? 3.5 : 0.6;
+      hydroStation.material.color.setHex(sim.emergency ? 0xef4444 : 0x0ea5e9);
+    }
+
+    // Главный цикл рендера
+    let frameCount = 0;
+    function animate() {
+      requestAnimationFrame(animate);
+      frameCount++;
+
+      if (simSpeed === 1) {
+        if (frameCount % 35 === 0) {
+          stepSimulation();
+          updateUI();
+        }
+      } else {
+        for (let i = 0; i < Math.ceil(simSpeed / 5); i++) {
+          stepSimulation();
+        }
+        updateUI();
+      }
+
+      // Плавное движение 3D-агента к выбранному объекту
+      agentGroup.position.lerp(targetPos, 0.08);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    animate();
+  </script>
+</body>
+</html>
